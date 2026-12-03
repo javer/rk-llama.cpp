@@ -463,10 +463,13 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
-    qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
-    cb(qkv_mixed, "qkv_mixed_transposed", il);
-
-    ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
+    // Keep qkv_mixed in its native channel-contiguous [conv_channels, n_tokens, n_seqs] layout:
+    // transpose only the tiny (conv_kernel_size - 1) state prefix, concat along dim=1 (pure memcpy),
+    // and return a zero-copy transposed view [n_tokens + conv_kernel_size - 1, conv_channels, n_seqs]
+    // for ggml_ssm_conv to convolve directly in channel-contiguous order without two full transposes.
+    ggml_tensor * conv_states_cm = ggml_transpose(ctx0, conv_states);
+    ggml_tensor * conv_input_cm  = ggml_concat(ctx0, conv_states_cm, qkv_mixed, 1);
+    ggml_tensor * conv_input     = ggml_transpose(ctx0, conv_input_cm);
     cb(conv_input, "conv_input", il);
 
     const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
@@ -474,14 +477,15 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
 
     if (cparams.n_rs_seq == 0) {
-        const int64_t s_idx  = conv_input->ne[0] - conv_states->ne[0];
+        const int64_t s_idx  = conv_input_cm->ne[1] - (conv_kernel_size - 1);
         const int64_t s_slot = 0;
 
-        ggml_tensor * conv_state_last =
-            ggml_view_3d(ctx0, conv_input,
-                    conv_kernel_size - 1, conv_channels, n_seqs,
-                    conv_input->nb[1], conv_input->nb[2],
-                    ggml_row_size(conv_input->type, s_idx));
+        ggml_tensor * conv_state_last_cm =
+            ggml_view_3d(ctx0, conv_input_cm,
+                    conv_channels, conv_kernel_size - 1, n_seqs,
+                    conv_input_cm->nb[1], conv_input_cm->nb[2],
+                    (size_t) s_idx * conv_input_cm->nb[1]);
+        ggml_tensor * conv_state_last = ggml_transpose(ctx0, conv_state_last_cm);
         cb(conv_state_last, "conv_state_last", il);
 
         ggml_tensor * conv_state_update =
@@ -499,14 +503,15 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
         for (int64_t t = 1; t <= K; ++t) {
-            const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
+            const int64_t s_idx  = std::max<int64_t>(0, conv_input_cm->ne[1] - (conv_kernel_size - 1) - K + t);
             const int64_t s_slot = K - t;
 
-            ggml_tensor * conv_state_last =
-                ggml_view_3d(ctx0, conv_input,
-                        conv_kernel_size - 1, conv_channels, n_seqs,
-                        conv_input->nb[1], conv_input->nb[2],
-                        ggml_row_size(conv_input->type, s_idx));
+            ggml_tensor * conv_state_last_cm =
+                ggml_view_3d(ctx0, conv_input_cm,
+                        conv_channels, conv_kernel_size - 1, n_seqs,
+                        conv_input_cm->nb[1], conv_input_cm->nb[2],
+                        (size_t) s_idx * conv_input_cm->nb[1]);
+            ggml_tensor * conv_state_last = ggml_transpose(ctx0, conv_state_last_cm);
 
             ggml_tensor * conv_state_update =
                 ggml_view_2d(ctx0,

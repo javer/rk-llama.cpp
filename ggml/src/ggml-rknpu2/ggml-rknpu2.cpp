@@ -645,6 +645,56 @@ static inline float rknpu_row_amax(const float* x, int n) {
     for (; k < n; ++k) amax = std::max(amax, std::abs(x[k]));
     return amax;
 }
+static inline void rknpu_dequant_i32_row(const int32_t* __restrict__ src, const float* __restrict__ wscale, float* __restrict__ dst, int n, float sa, bool first_k) {
+    int k = 0;
+    const float32x4_t vsa = vdupq_n_f32(sa);
+    if (wscale) {
+        if (first_k) {
+            for (; k + 16 <= n; k += 16) {
+                float32x4_t f0 = vcvtq_f32_s32(vld1q_s32(src + k +  0));
+                float32x4_t f1 = vcvtq_f32_s32(vld1q_s32(src + k +  4));
+                float32x4_t f2 = vcvtq_f32_s32(vld1q_s32(src + k +  8));
+                float32x4_t f3 = vcvtq_f32_s32(vld1q_s32(src + k + 12));
+                vst1q_f32(dst + k +  0, vmulq_f32(f0, vmulq_f32(vsa, vld1q_f32(wscale + k +  0))));
+                vst1q_f32(dst + k +  4, vmulq_f32(f1, vmulq_f32(vsa, vld1q_f32(wscale + k +  4))));
+                vst1q_f32(dst + k +  8, vmulq_f32(f2, vmulq_f32(vsa, vld1q_f32(wscale + k +  8))));
+                vst1q_f32(dst + k + 12, vmulq_f32(f3, vmulq_f32(vsa, vld1q_f32(wscale + k + 12))));
+            }
+            for (; k < n; ++k) dst[k] = (float)src[k] * (sa * wscale[k]);
+        } else {
+            for (; k + 16 <= n; k += 16) {
+                float32x4_t f0 = vcvtq_f32_s32(vld1q_s32(src + k +  0));
+                float32x4_t f1 = vcvtq_f32_s32(vld1q_s32(src + k +  4));
+                float32x4_t f2 = vcvtq_f32_s32(vld1q_s32(src + k +  8));
+                float32x4_t f3 = vcvtq_f32_s32(vld1q_s32(src + k + 12));
+                vst1q_f32(dst + k +  0, vfmaq_f32(vld1q_f32(dst + k +  0), f0, vmulq_f32(vsa, vld1q_f32(wscale + k +  0))));
+                vst1q_f32(dst + k +  4, vfmaq_f32(vld1q_f32(dst + k +  4), f1, vmulq_f32(vsa, vld1q_f32(wscale + k +  4))));
+                vst1q_f32(dst + k +  8, vfmaq_f32(vld1q_f32(dst + k +  8), f2, vmulq_f32(vsa, vld1q_f32(wscale + k +  8))));
+                vst1q_f32(dst + k + 12, vfmaq_f32(vld1q_f32(dst + k + 12), f3, vmulq_f32(vsa, vld1q_f32(wscale + k + 12))));
+            }
+            for (; k < n; ++k) dst[k] += (float)src[k] * (sa * wscale[k]);
+        }
+    } else {
+        if (first_k) {
+            for (; k + 16 <= n; k += 16) {
+                vst1q_f32(dst + k +  0, vmulq_f32(vcvtq_f32_s32(vld1q_s32(src + k +  0)), vsa));
+                vst1q_f32(dst + k +  4, vmulq_f32(vcvtq_f32_s32(vld1q_s32(src + k +  4)), vsa));
+                vst1q_f32(dst + k +  8, vmulq_f32(vcvtq_f32_s32(vld1q_s32(src + k +  8)), vsa));
+                vst1q_f32(dst + k + 12, vmulq_f32(vcvtq_f32_s32(vld1q_s32(src + k + 12)), vsa));
+            }
+            for (; k < n; ++k) dst[k] = (float)src[k] * sa;
+        } else {
+            for (; k + 16 <= n; k += 16) {
+                vst1q_f32(dst + k +  0, vfmaq_f32(vld1q_f32(dst + k +  0), vcvtq_f32_s32(vld1q_s32(src + k +  0)), vsa));
+                vst1q_f32(dst + k +  4, vfmaq_f32(vld1q_f32(dst + k +  4), vcvtq_f32_s32(vld1q_s32(src + k +  4)), vsa));
+                vst1q_f32(dst + k +  8, vfmaq_f32(vld1q_f32(dst + k +  8), vcvtq_f32_s32(vld1q_s32(src + k +  8)), vsa));
+                vst1q_f32(dst + k + 12, vfmaq_f32(vld1q_f32(dst + k + 12), vcvtq_f32_s32(vld1q_s32(src + k + 12)), vsa));
+            }
+            for (; k < n; ++k) dst[k] += (float)src[k] * sa;
+        }
+    }
+}
+
 static inline void rknpu_quant_row_i8(const float* x, int8_t* y, int n, float scale) {
     const float iscale = (scale == 0.0f) ? 0.0f : 1.0f / scale;
     const float32x4_t vs = vdupq_n_f32(iscale);
@@ -887,13 +937,7 @@ static bool rk_job_dequant(RkJob & jb) {
                 else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += src_ptr[n] * (sa * (wscale ? wscale[n] : 1.0f)); }
             } else if (npu_type_c == rknpu2_configuration::NPU_TYPE_INT32) {
                 const int32_t* src_ptr = (const int32_t*)jb.C[idx]->virt_addr + (size_t)m * N_segment;
-                if (wscale) {
-                    if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * (sa * wscale[n]); }
-                    else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += (float)src_ptr[n] * (sa * wscale[n]); }
-                } else {
-                    if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * sa; }
-                    else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += (float)src_ptr[n] * sa; }
-                }
+                rknpu_dequant_i32_row(src_ptr, wscale, dst_ptr, N_segment, sa, first_k);
             } else if (npu_type_c == rknpu2_configuration::NPU_TYPE_INT16) {
                 const int16_t* src_ptr = (const int16_t*)jb.C[idx]->virt_addr + (size_t)m * N_segment;
                 if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * (sa * (wscale ? wscale[n] : 1.0f)); }
@@ -2289,13 +2333,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += src_ptr[n] * (sa * (wscale ? wscale[n] : 1.0f)); }
                         } else if (npu_type_c == rknpu2_configuration::NPU_TYPE_INT32) {
                             const int32_t* src_ptr = (const int32_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
-                            if (wscale) {
-                                if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * (sa * wscale[n]); }
-                                else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += (float)src_ptr[n] * (sa * wscale[n]); }
-                            } else {
-                                if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * sa; }
-                                else         { for (int n = 0; n < N_segment; ++n) dst_ptr[n] += (float)src_ptr[n] * sa; }
-                            }
+                            rknpu_dequant_i32_row(src_ptr, wscale, dst_ptr, N_segment, sa, first_k);
                         } else if (npu_type_c == rknpu2_configuration::NPU_TYPE_INT16) {
                             const int16_t* src_ptr = (const int16_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
                             if (first_k) { for (int n = 0; n < N_segment; ++n) dst_ptr[n]  = (float)src_ptr[n] * (sa * (wscale ? wscale[n] : 1.0f)); }
