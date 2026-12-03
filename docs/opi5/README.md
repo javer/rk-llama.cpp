@@ -1,4 +1,4 @@
-> Current status (2026-10-10, `9ac4a089e`): NPU FA 默认开启；native-B 在 mx4 修复基线上恢复为默认路径；S 为 fp16（type-4 QK matmul）且 softmax 单缓冲原地写回；FA_POOL 与 fast-exp 均为 opt-in。早期可靠性修复（CPU PV fp32 累加、RKNN 错误传播、matmul ctx LRU）见 [2026-10-05 reliability notes](reliability-20261005.md)；量化全链损伤的 fp16 真值实测见第 6 节末尾。
+> Current status (2026-12-03, `626156cbc`): 合并上游 `2280f0fd1` + `librknnrt 2.5.0`；`Q8_0` 默认走 `W8A8_HADAMARD`，权重 matmul 固定 `{32, 128, 256}` 三桶；原生支持单文件 GGUF 跑 `pplx-embed-v2-context-0.6b`（Qwen3.5-0.6B 混合 GDN+双向 FA，内嵌 `cls.output.weight` + `pplx.contextual.*` 元数据，`pooling=none` 跳过 `lm_head`、`tanh` 归一化、分段均值池化）；CPU 侧完成零转置 `CONCAT`/`SSM_CONV`、NEON `RMS_NORM`/`GATED_DELTA_NET`/`dequant C` 及 FA V 预打包 + 无分支 softmax 优化（4K 669–673 tok/s、2K 923–955 tok/s）。`FA_POOL` 与 `FAST_EXP` 仍为 opt-in；早期可靠性修复见 [2026-10-05 reliability notes](reliability-20261005.md)。
 
 # Orange Pi 5 (RK3588S) 上的 NPU 加速 embedding：ggml-rknpu2 优化分支
 
@@ -7,8 +7,7 @@
 感谢两位原作者，这里的全部工作都建立在他们的代码之上。许可证与上游一致（MIT，见仓库根目录 `LICENSE`）。
 
 目标场景：在 **Orange Pi 5（RK3588S，8 GB）** 上用 `llama-embedding` / `llama-server --embedding` 跑
-**jina-embeddings-v5-small（Qwen3-0.6B 架构，Q8_0 GGUF）** 这类 decoder-only embedding 模型（`--pooling last`），
-输入长度 100–2000 token。下面所有数字都是在这块板子上实测得到的，没有做外推。
+**jina-embeddings-v5-small（Qwen3-0.6B，causal `--pooling last`）** 与 **pplx-embed-v2-context-0.6b（Qwen3.5-0.6B 混合 GDN + 双向 FA，单文件 contextual GGUF）** 等 embedding 模型，输入长度覆盖 16–4096 token。下面所有数字都是在这块板子上实测得到的，没有做外推。
 
 ## 1. 改了什么（按 commit 顺序）
 
@@ -32,13 +31,17 @@
 | S fp16 + 单缓冲 softmax（10-10，`b2dccd0a7`+`9c782a1f9`） | QK matmul 换 type-4（fp16×fp16→fp16，板上探针 1.72×），S 的 native C 布局 `(Nq/8,M,8)` 与 PV 的 A 布局逐元素相同 → softmax 两遍式原地覆写 S，删除独立 P 缓冲和 P 同步。长文本吞吐 +11~22% | – |
 | FA worker pool（10-05 加入，10-10 回退） | 常驻线程池实测对 525-token 短请求抽 42% 墙钟税（2.05→3.52 s），长请求无益——per-node 临时线程对短请求更优 | `RKNPU_FA_POOL`（默认 0，opt-in） |
 | softmax fp16 fast-exp（10-10，`9ac4a089e`） | 5 阶 Horner `v_exp8_f16`（f32 归约 + f16 多项式 + 2^n 位域构造），内核对标量 expf 11.4×、精度 2.5× 于参考标量版；但同负载 A/B 端到端持平（循环瓶颈在访存/逐行逻辑，非 exp 算术），故 opt-in。同时 CMake 加 `-march=armv8.2-a+fp16`（FMLA.8H 原生生成） | `RKNPU_FA_FAST_EXP`（默认 0，opt-in） |
+| 3 桶 matmul + librknnrt 2.5.0 + Q8 默认 Hadamard（10-21~26，`f408a05ae`..`4cff6745b`） | 权重 matmul M 分块固定 `{32, 128, 256}` 三桶（全部装入 `RKNPU_MAX_MCTX=2048` 不再驱逐重建）；升级内置 `librknnrt` 至 2.5.0；合并上游 `2280f0fd1`；`Q8_0` 默认管线改为 `W8A8_HADAMARD` | `RKNPU_MAX_MCTX`、`RKNPU_HYBRID` |
+| 单文件 contextual 嵌入 + 跳过非 causal `lm_head`（12-03，`1259841e1`） | `llama-graph` 对非 causal 嵌入模型在 `pooling=none` 下也跳过 `lm_head`（4K 省 ~3.8 s / ~1 GB）；`common_embd_normalize` 新增 `-2`（float `tanh`）、`-3`（Perplexity `round(tanh·127)`）、`-4`（`tanh+L2`）；`llama-server` 读取 GGUF `pplx.contextual.*` 元数据，原生支持 `/v1/embeddings` 下 `[Q] ` / `[D] ` / `<|chunk_sep|>`、`input_type=query/document/passage`、嵌套数组与按字节偏移分段均值池化，配合内嵌 F32 `cls.output.weight` 实现单 GGUF + 单二进制无适配器部署 | `--embd-normalize`（contextual 默认 `-3`） |
+| GDN 零转置布局 + NEON CPU 算子与 dequant C（12-03，`e475b74c6` + `b992c64ba`） | `delta-net-base` 改沿 `dim=1` 拼接保持通道连续并传零拷贝转置视图给 `SSM_CONV`（消除每层 2 次 96 MB 转置，`CONCAT` 6234→347 ms、`SSM_CONV` 1219→380 ms）；`RMS_NORM` 改为扁平 4 核 + 4 路 NEON FMA（1576→758 ms）；`GATED_DELTA_NET` 4-pass 融合为 1-pass NEON（支持 FP32 与纯 FP16 `fmla.8h`）；`ggml-rknpu2` INT32→FP32 `dequant C` 改为 16 路 NEON FMA | `GGML_GDN_MODE`（默认 1=FP32；3=纯 FP16 NEON） |
+| NPU FA V 预打包复用 + 无分支 softmax（12-03，`626156cbc`） | V 与 K 同样按 KV head 4 核并行预打包进 `vbuf[g]`，按 `(g, k0)` 排序并线程内复用已同步 staging 缓冲（`bind+B fill` 3211→488 thr-ms，−85%）；`uniform_clean` 干净块走 FP16 `vmaxq_f16` 行最大（−49%）+ 去取模/无分支 `v_expf_neg`（−32%），带 mask 行保留原路径 | `RKNPU_FA_FAST_EXP`（仍默认 0） |
 
 ## 2. 环境要求
 
 - 硬件：Orange Pi 5（RK3588S，8 GB RAM）。big core 是 cpu4-7（A76，最高 2.4 GHz），little core 是 cpu0-3（A55）。
 - 内核 / 驱动：rknpu 驱动 **0.9.8**。测试板用的是打过补丁的 DKMS 包 `0.9.8-3~opi5fix1`（内核 7.1.8-edge-rockchip64）。驱动补丁见
   <https://github.com/lurenJBD/rk3588-rknn-core/issues/1>。
-- 运行库：librknnrt **2.3.2**。仓库里 `ggml/src/ggml-rknpu2/libs/` 自带（`rknn_matmul_api.h` 标注 2.3.2）。
+- 运行库：librknnrt **2.5.0**（`4828932ac` 升级，仓库 `ggml/src/ggml-rknpu2/libs/` 自带）。
 - 每个 NPU 进程启动前：`ulimit -n 65536`（后端会打开大量 dma-buf fd，上游 README 同样要求）。
 - 散热：长时间满载时 SoC 会到 75–80 °C（第一个 trip point 是 85 °C），实测已经出现降频导致的波动。**建议加散热片 + 风扇。**
 
@@ -88,13 +91,20 @@ curl -s http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' 
 - **不要加 `--no-mmap`**：默认 `RKNPU_HOST_COMPUTE=1` 时，`--no-mmap` 的加载路径不会调用 `set_tensor`，NPU 的权重打包不会发生，会直接加载失败。
   如果一定要用 `--no-mmap`，请同时设 `RKNPU_HOST_COMPUTE=0`（会恢复旧的拷贝路径，速度更慢）。
   另外：内存紧张时 mmap 的模型页可能被换出，导致个别 forward 卡顿，这是实测到的噪声来源之一。
-- **生产部署（systemd 用户服务，开机自启）**：板上 `~/.config/systemd/user/jina-embed.service`
-  （`loginctl enable-linger liyifan` 已开），参数 `-c 8192 -b 4096 -ub 4096 -np 1 --kv-unified -t 4`，
-  `CPUAffinity=4-7`（板测必须复刻，否则自旋/CPU 数据全盘失真），管线经 `~/.config/jina-embed.env`
-  （当前 `RKNPU_HYBRID=W8A8_HADAMARD RKNPU_FA=1 RKNPU_FA_MAX_CTX=512`）。
-  `systemctl --user restart jina-embed` 重启；日志在 `~/services/logs/jina-embed.log`。`LimitNOFILE=65536` 由 systemd 下发
-  （手动 nohup 起测试实例**必须先 `ulimit -n 65536`**，否则 FA ctx 预热时 fd 耗尽退化到 CPU FA）。
-  手动测试实例另需 `taskset -c 4-7` 复刻绑核；验收对比直连 8310（8311 网关会加输入前缀，与裸文本基线不可直接比）。
+- **当前生产部署（`pplx-embed.service`，2026-12-03 起）**：
+  - 单文件模型：`~/models/pplx-embed-v2-context-0.6b/pplx-embed-v2-context-0.6b-Q8_0-sq0.75.gguf`（516 MB，SmoothQuant α=0.75 + 内嵌 F32 `cls.output.weight` + `pplx.contextual.*` 元数据）
+  - 服务目录：`~/services/pplx-embed/current/bin/llama-server`；日志：`~/services/logs/pplx-embed.log`
+  - Unit：`~/.config/systemd/user/pplx-embed.service`（`enabled`，`CPUAffinity=4 5 6 7`，`LimitNOFILE=65536`，`Restart=on-failure`）
+  - 启动参数：`--embedding --pooling none -ngl 0 -c 4096 -b 4096 -ub 4096 -np 1 --kv-unified -t 4 --host 0.0.0.0 --port 8310`
+  - 环境变量（`~/.config/pplx-embed.env`）：`RKNPU_HYBRID=W8A8_HADAMARD`、`RKNPU_FA=1`、`RKNPU_FA_MAX_CTX=512`、`GGML_GDN_MODE=3`、`LD_LIBRARY_PATH=/home/liyifan/services/pplx-embed/current/bin`
+  - 接口示例（OpenAI `/v1/embeddings`，零适配器，默认输出 `-3` 即 Perplexity 官方 `round(tanh·127)`）：
+    ```sh
+    # Query（支持 input_type=query 或 "[Q] " 前缀，两者逐位一致）
+    curl -s http://127.0.0.1:8310/v1/embeddings -H 'Content-Type: application/json'       -d '{"input": "What drives scientific breakthroughs?", "input_type": "query"}'
+    # Document（支持 input_type=document、"[D] c0<|chunk_sep|>c1" 或嵌套数组 [["c0","c1"]]）
+    curl -s http://127.0.0.1:8310/v1/embeddings -H 'Content-Type: application/json'       -d '{"input": [["chunk 0", "chunk 1", "chunk 2"]]}'
+    ```
+  - 旧 `jina-embed.service` 与 `jina-gateway.service` 保留为 `disabled` 以便随时回滚。手动起测试实例务必先执行 `ulimit -n 65536` 并 `taskset -c 4-7`。
 - 多 NPU 进程 / 省电：参考上游的 `RKNPU_CORES`、`RKNPU_DOMAINS`（见 `ggml/src/ggml-rknpu2/README.md`）。
 
 ## 5. 环境变量
@@ -103,7 +113,7 @@ curl -s http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' 
 |---|---|---|
 | `RKNPU_FA` | 1 | 1 = `FLASH_ATTN_EXT` 在 NPU 上跑（**默认开启**）；0 = 原来的 CPU FA。key 长度硬上限 8192（RKNN 物理边界，2026-10-10 起不再有降档旋钮） |
 | `RKNPU_FA_KSKIP` | 1 | 1 = 多序列 batch 里每个 tile 从自己的第一条 key 开始算（对齐 tile 粒度）；0 = 从 key 0 开始。两种模式输出逐字节一致 |
-| `RKNPU_FA_NATIVE_B` | 1 | 1 = K/V 以 NPU 原生布局绑定（set_io_mem 不做 CPU 转换）；0 = 旧路径（TP_NORM/普通布局，每次绑定转换）。启动时自动探测，失败也回旧路径。曾在 2026-10-03 误删（长度切换腐蚀被错误归因），mx4 重置修复后于 10-10 恢复默认开 |
+| `RKNPU_FA_NATIVE_B` | 1 | 1 = K/V 以 NPU 原生布局绑定（set_io_mem 不做 CPU 转换；2026-12-03 起全窗口 V 与 K 同样按 KV head 预打包并在同节点线程内复用 staging）；0 = 旧路径（TP_NORM/普通布局） |
 | `RKNPU_FA_POOL` | 0 | 1 = FA 常驻 worker 线程池。实测短请求（~525 tok）墙钟 +42%、长请求无益，故默认关 |
 | `RKNPU_FA_FAST_EXP` | 0 | 1 = softmax exp 用 fp16 5 阶 Horner 内核。A/B 端到端持平（循环非 exp 受限），opt-in 保留 |
 | `RKNPU_FA_MAX_CTX` | 192 | NPU attention context 数量上限（LRU 淘汰）。**生产设 512**：形状笛卡尔积超 192 时每请求换血（created 458/evicted 278，白烧 ~1.2 s 创建），512 后 warm 请求创建趋零 |
@@ -122,6 +132,7 @@ curl -s http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' 
 | `GGML_FA_OPT1_PACK` | 1 | CPU FA：K/V tile 打包到连续 scratch |
 | `GGML_FA_OPT1_QKCHUNK` | 32 | CPU FA：fp16 QK 累加链长度（32/64/128） |
 | `GGML_CPU_OPPROF` | 0 | 1 = 退出时打印 CPU 各 op 的总耗时 |
+| `GGML_GDN_MODE` | 1 | `GATED_DELTA_NET` CPU 内核：0 = 上游 4-pass FP32；1 = 1-pass 行融合 FP32 NEON（默认，无损）；2 = FP16 state + FP32 算（转换反噬，不推荐）；3 = 纯 FP16 NEON `fmla.8h`（32 KB state 常驻 L1D，算子快 1.47×，4K 对 FP32 余弦 0.99990，生产开启） |
 | `LLAMA_EMBD_KEEP_LM_HEAD` | 未设置 | 设置后 pooled embedding 仍然构建 lm_head（旧行为） |
 
 ## 6. 实测结果
@@ -252,6 +263,40 @@ llama.cpp 原生反量化、无激活量化、无 NPU）把损伤分解成两半
 - 已判死的优化方向（勿重复踩）：CPU softmax 侧一切"算得更快"类改动（范围裁剪/fast-exp/f16 max）、K/V staging 缓存
   （仅占 FA 7%）、mask 跨层缓存（0.3%）、FA_POOL 默认开（短请求 +42% 税）、Q4_K_M（见第 8 节）、W8A16（硬件不支持）。
 
+### pplx-embed-v2-context-0.6b（Qwen3.5-0.6B 混合 GDN+双向 FA）量化与全栈优化（2026-12-03，`626156cbc`）
+
+#### 1) SmoothQuant 离线折叠 + W8A8_HADAMARD 精度对照（47 条多语种/长度梯度/代码/contextual，对官方 F32 余弦）
+
+Qwen3.5 的精确折叠须注意：`Qwen3_5RMSNorm` 有效系数为 `1 + weight`（写回 `(1+w)/s - 1`）；GDN 的 `linear_attn.norm`（128 维）在 16 个头间共享，按 `head_dim` 取几何平均绑定 scale；`down_proj` scale 折入 `up_proj` 行；`o_proj` 因 GQA 跳过。离线折叠精确度残差 `1.04e-5`，同一 GGUF 内嵌 F32 `cls.output.weight`（4 MB）并修正 `<|chunk_sep|>`（248079）为 `USER_DEFINED`。
+
+| 权重 | NPU 管线 | 均值 cos | 最差 cos | 备注 |
+|---|---|---:|---:|---|
+| F16 | `W16A16_STANDARD` | 0.999992 | 0.999986 | 板上 FP16 底线 |
+| Plain Q8_0 | `W8A8_STANDARD` | 0.992821 | 0.989075 | 无平滑、无旋转 |
+| Plain Q8_0 | `W8A8_HADAMARD` | 0.999384 | 0.998718 | 仅旋转（主要收益来源） |
+| SQ `α=0.5` Q8_0 | `W8A8_STANDARD` | 0.996646 | 0.994566 | 仅平滑 |
+| SQ `α=0.75` Q8_0 | `W8A8_STANDARD` | 0.997495 | 0.994969 | 仅平滑 |
+| SQ `α=0.5` Q8_0 | `W8A8_HADAMARD` | 0.999591 | 0.999227 | 重复运行逐位一致 |
+| **SQ `α=0.75` Q8_0** | **`W8A8_HADAMARD`** | **0.999624** | **0.999349** | **生产选型，重跑逐位一致** |
+| SQ `α=0.9` / `1.0` | `W8A8_HADAMARD` | 0.999545 / 0.999422 | 0.999201 / 0.999053 | 过压权重格开始回落 |
+
+#### 2) 端到端优化历程（同一套 17 笔防前缀缓存负载，`taskset -c 4-7 -t 4`，`-c 4096 -b 4096 -ub 4096`）
+
+| 阶段 | 525 tok | 2036 tok | 3926 tok (4K) | 关键算子变化 / NPU 占比 |
+|---|---:|---:|---:|---|
+| 跳过 `lm_head` 前（`--pooling none` 原版） | ~107 tok/s (4.76 s) | – | – | CPU 对全词表 `[1024,248320]` 算 logits，额外吃 ~3.8 s / ~1 GB |
+| 跳过 `lm_head` 后（优化前基线，`1259841e1`） | 515 tok/s (1.03 s) | 412 tok/s (4.89 s) | 343 tok/s (11.44 s) | `CONCAT` 单核 24 KB 跨步占 CPU 49.7%（6.23 s/24 次）；NPU 占比 40.8% |
+| 零转置 `CONCAT`/`SSM_CONV` + NEON `RMS_NORM`/`dequant C` + Mode 1（`b992c64ba`） | 802–912 tok/s | 630 tok/s | 568–610 tok/s (6.43–6.92 s) | `CONCAT` 347 ms、`SSM_CONV` 380 ms、`RMS_NORM` 758 ms；NPU 占比 62.0% |
+| + `GGML_GDN_MODE=3`（纯 FP16 NEON `fmla.8h`） | 678–1010 tok/s | 641–785 tok/s | 571–643 tok/s (6.11–6.24 s) | `GATED_DELTA_NET` 降到 1.91 s（仅占 E2E **9.2%**），4K 对 FP32 余弦 0.999896 raw / 0.999748 int8 |
+| **+ FA V 预打包复用 + FP16 `vmaxq_f16` + 无分支 `v_expf_neg`（`626156cbc`，现线上）** | **666–700 tok/s** | **923–955 tok/s (2.13 s)** | **669–673 tok/s (5.83 s)** | `FA bind+B fill` 3211→488 thr-ms (−85%)、`softmax max` −49%、`exp+P` −32%；17 笔总墙钟 20.65→17.88 s (−13.4%)；`FA_CHECK=3` 全部 `cos=1.000000` |
+
+- **内存实测（`-c 4096 -b 4096 -ub 4096`）**：空载 RSS **1.27 GiB**（`RssAnon` 561 MiB + `RssFile` 501 MiB + `RssShmem` 238 MiB），跑完 3924 tok 满载峰值 `VmHWM` **1.90 GiB**，整机剩余 `MemAvailable` 4.39 GiB。
+- **本轮新增判死/不采纳清单**：
+  - `SiLU`/`SwiGLU` 4× NEON 展开：爆 AArch64 32 寄存器上限溢出到栈，反而慢 +217 ms（已回退）。
+  - `GGML_GDN_MODE=2`（FP16 state + FP32 算）：每 16 元素多 12 条 `fcvtl/fcvtn` 与 `fmla` 抢 ASIMD 发射槽，比纯 FP32 更慢。
+  - Chunkwise GDN（`build_delta_net_chunking`）与 `ADD+RMSNorm` / `QK-Norm+RoPE` 融合：Mode 3 后 `GATED_DELTA_NET` 已仅占 E2E 9.2%、`ADD` 占 1.5%、`ROPE` 占 0.7%，重构或手写融合核性价比极低。
+  - `RKNPU_FA_FAST_EXP=1`：在去取模/无分支新循环下第 3 次配对测试仍更慢（20.39 s vs 17.88 s），维持默认关闭。
+
 ## 7. 内存
 
 - 每个 NPU attention context 约 0.3–0.5 MB（96 个 context：VmRSS +36.5 MB，其中 RssShmem +28.4 MB；不占 CMA）。
@@ -265,11 +310,11 @@ llama.cpp 原生反量化、无激活量化、无 NPU）把损伤分解成两半
 
 - **Q4_K_M 别用在这条分支上（当前是负优化）**：Q4_K 会被路由到 NPU 的 `W4A4_HADAMARD`（INT4×INT4→INT16）路径，但该路径在 librknnrt 2.3.2 上有两个独立的坑：INT4 matmul context 创建约 31.7 ms/个（fp16 路径的 48 倍，每 forward 588 个，占 matmul 总时间 65%），单次 run 平均 11.3 ms（fp16 路径的 15.6 倍）。实测 jina-v5 Q4_K_M @1023 token 只有 90–160 tok/s，比纯 CPU 跑 Q4（155–210 tok/s）还慢，远低于 Q8+NPU（450–610 tok/s）。本分支请用 Q8_0；想让 Q4 留在 CPU 需要清空 `default_patterns[GGML_TYPE_Q4_K]`（目前没有现成环境变量）。
 - **首个 batch 的 context 创建开销**：每次出现新的 key 长度时要创建 context，547 / 1023 / 1975 token 分别约 36 / 52 / 141 ms。177 token 这种单次短 batch 开 FA 反而稍慢。
-- **CPU softmax 不是流水线瓶颈，别再从这里挤速度**：profiler 细分显示 softmax 计算占该段 89%，但逐行范围裁剪（值逐位一致）实测 e2e 持平或更慢；2026-10-10 的 fast-exp A/B 再添一证——把 exp 换成 11.4× 的 fp16 内核（同绑核同负载），端到端与 exp+P 线程时间均零变化，说明该循环瓶颈在访存与逐行逻辑而非 exp 算术，且 CPU softmax 本就被每核双提交线程遮在 NPU matmul 之下。想再快只能减少 job 数 / 把 softmax（或整个 FA）融合上 NPU。
+- **CPU softmax `fast-exp` 不是瓶颈**：对 `exp` 算术本身换 5 阶 FP16 多项式（`RKNPU_FA_FAST_EXP=1`）经 2026-10-10 与 2026-12-03 三次配对测试均未带来端到端收益（维持默认关闭）；但消除冗余的 V 8×8 重转置与内层逐元素 `%` 取模/分支（`626156cbc`）在双向注意力下实测使 NPU FA 墙钟下降 18%、2K 吞吐提升 45%。
 - **需要 3 行 `llama-context` 补丁**：没有它时，`flash_attn = auto` 遇到 RKNPU 上的 FA 节点会把 flash attention 整体关掉（CPU FA 也一起关，变得更慢）。
 - **发热降频**：满载时板子到 75–80 °C，warm 吞吐会有明显波动（例如 1975 token、FA 关，从 346 掉到 278–301 tok/s）。建议主动散热。
 - 随机截取的文本片段（从句子中间开始）和 CPU 参考的 cosine 更低：40 条里有 19 条低于 0.996，FA 关的时候也一样（最低 0.988）。开启 NPU attention 后平均值基本不变（0.9948 vs 0.9950）。
-- 只测了 Qwen3-0.6B（jina-v5-small）这种形状：head_dim 128、GQA 16/8、causal。其他 head_dim（32 的倍数且 ≤ 256）会走 NPU 路径，但没有验证过；
+- 已实测验证两种形状：Qwen3-0.6B（jina-v5-small，`head_dim=128`、GQA 16/8、causal）与 Qwen3.5-0.6B 混合 GDN+FA（pplx-embed-v2-context-0.6b，`head_dim=256`、GQA 8/2、bidirectional）。其他 `head_dim`（32 的倍数且 ≤ 256）会走 NPU 路径但未经完整验收；
   ALiBi、softcap、sinks、非 F16 KV cache 会自动回退到 CPU。
 - `--no-mmap` 需要同时设 `RKNPU_HOST_COMPUTE=0`（见上文）。
 - 开启 `RKNPU_FA` 时，第一个（cold）batch 的结果偶尔有很小的 run-to-run 差异（同一输入 cos 0.99697 vs 0.99709，都 ≥ 0.996）；warm batch 和多 batch 的长时间运行在重复测试中逐字节一致。磁盘 I/O 压力大的时间窗里这个差异更容易出现（曾实测同一天安静时段 6 连跑逐字节一致，重 I/O 时段同二进制两轮之间 min cos 0.9975）；逐层 `RKNPU_FA_CHECK` 始终是 1.000000。
