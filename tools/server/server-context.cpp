@@ -1016,6 +1016,12 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
+    // optional contextual embedding metadata read from GGUF (pplx.contextual.*)
+    bool        contextual_embed = false;
+    std::string contextual_query_prefix;
+    std::string contextual_document_prefix;
+    std::string contextual_boundary_marker;
+
     bool has_cap_tts() const {
         return mctx != nullptr && mtmd_gen_audio_get_info(mctx).type != MTMD_GEN_AUDIO_TYPE_NONE;
     }
@@ -1303,6 +1309,23 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        {
+            auto read_meta = [&](const char * key) -> std::string {
+                char buf[256];
+                int32_t n = llama_model_meta_val_str(model_tgt, key, buf, sizeof(buf));
+                return n > 0 ? std::string(buf, std::min<size_t>(n, sizeof(buf) - 1)) : std::string();
+            };
+            contextual_query_prefix    = read_meta("pplx.contextual.query_prefix");
+            contextual_document_prefix = read_meta("pplx.contextual.document_prefix");
+            contextual_boundary_marker = read_meta("pplx.contextual.boundary_marker");
+            contextual_embed           = !contextual_boundary_marker.empty();
+            if (contextual_embed) {
+                SRV_INF("contextual embedding enabled: query_prefix=%s document_prefix=%s boundary_marker=%s\n",
+                        contextual_query_prefix.c_str(), contextual_document_prefix.c_str(),
+                        contextual_boundary_marker.c_str());
+            }
+        }
 
         try {
             decision.init(model_tgt);
@@ -2428,33 +2451,66 @@ private:
 
         std::vector<float> embd_res(n_embd_out, 0.0f);
 
-        for (int i = 0; i < batch.size(); ++i) {
-            if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
-                continue;
+        if (!slot.task->embd_spans.empty() && llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
+            std::vector<const float *> tok_embds;
+            tok_embds.reserve(slot.task->n_tokens());
+            for (int i = 0; i < batch.size(); ++i) {
+                if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
+                    continue;
+                }
+                tok_embds.push_back(llama_get_embeddings_ith(slot.ctx_tgt, i));
             }
-
-            const float * embd = nullptr;
-            if (llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
-                embd = llama_get_embeddings_ith(slot.ctx_tgt, i);
-            } else {
-                embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.tokens[i].seq_id);
-            }
-
-            if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.tokens[i].id, batch.tokens[i].seq_id);
-
-                res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
-                continue;
-            }
-
-            // normalize only when there is pooling
-            if (llama_pooling_type(slot.ctx_tgt) != LLAMA_POOLING_TYPE_NONE) {
-                common_embd_normalize(embd, embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
+            std::vector<double> acc(n_embd_out, 0.0);
+            std::vector<float>  mean(n_embd_out, 0.0f);
+            for (const auto & span : slot.task->embd_spans) {
+                const int32_t s0 = std::max<int32_t>(0, span.first);
+                const int32_t e0 = std::min<int32_t>((int32_t) tok_embds.size(), span.second);
+                std::fill(acc.begin(), acc.end(), 0.0);
+                int32_t count = 0;
+                for (int32_t t = s0; t < e0; ++t) {
+                    if (tok_embds[t] != nullptr) {
+                        for (int d = 0; d < n_embd_out; ++d) {
+                            acc[d] += (double) tok_embds[t][d];
+                        }
+                        ++count;
+                    }
+                }
+                const double inv = count > 0 ? 1.0 / (double) count : 0.0;
+                for (int d = 0; d < n_embd_out; ++d) {
+                    mean[d] = (float) (acc[d] * inv);
+                }
+                common_embd_normalize(mean.data(), embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
                 res->embedding.push_back(embd_res);
-                break;
             }
+        } else {
+            for (int i = 0; i < batch.size(); ++i) {
+                if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
+                    continue;
+                }
 
-            res->embedding.emplace_back(embd, embd + n_embd_out);
+                const float * embd = nullptr;
+                if (llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
+                    embd = llama_get_embeddings_ith(slot.ctx_tgt, i);
+                } else {
+                    embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.tokens[i].seq_id);
+                }
+
+                if (embd == nullptr) {
+                    SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.tokens[i].id, batch.tokens[i].seq_id);
+
+                    res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
+                    continue;
+                }
+
+                // normalize only when there is pooling
+                if (llama_pooling_type(slot.ctx_tgt) != LLAMA_POOLING_TYPE_NONE) {
+                    common_embd_normalize(embd, embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
+                    res->embedding.push_back(embd_res);
+                    break;
+                }
+
+                res->embedding.emplace_back(embd, embd + n_embd_out);
+            }
         }
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
@@ -5132,6 +5188,11 @@ server_context_meta server_context::get_meta() const {
         /* slot_n_ctx              */ impl->n_ctx_slot(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
+        /* contextual_embed           */ impl->contextual_embed,
+        /* contextual_query_prefix    */ impl->contextual_query_prefix,
+        /* contextual_document_prefix */ impl->contextual_document_prefix,
+        /* contextual_boundary_marker */ impl->contextual_boundary_marker,
+
         /* chat_params             */ impl->chat_params,
         /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
 
@@ -6734,7 +6795,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         return res;
     }
 
-    if (res_type != TASK_RESPONSE_TYPE_NONE && meta->pooling_type == LLAMA_POOLING_TYPE_NONE) {
+    const bool use_contextual = meta->contextual_embed && meta->pooling_type == LLAMA_POOLING_TYPE_NONE;
+    if (res_type != TASK_RESPONSE_TYPE_NONE && meta->pooling_type == LLAMA_POOLING_TYPE_NONE && !use_contextual) {
         res->error(format_error_response("Pooling type 'none' is not OAI compatible. Please use a different pooling type", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
@@ -6772,14 +6834,124 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
     };
 
+    // Contextual tokenization matching Perplexity PplxContextualModel.prepare_inputs():
+    //   - query ("[Q] ..."): prepend query_prefix token id, tokenize body with parse_special=false, pool [0, n)
+    //   - document ("[D] c0<|chunk_sep|>c1..." or ["c0", "c1", ...]): tokenize with parse_special=false
+    //     (splits "[D] " like split_special_tokens=True while keeping USER_DEFINED <|chunk_sep|> intact),
+    //     and map each chunk byte range to exact overlapping token indices [tok_start, tok_end).
+    auto tokenize_contextual_chunks = [&](const std::string & full_text, const std::vector<std::pair<size_t, size_t>> & byte_spans,
+                                          std::vector<std::pair<int32_t, int32_t>> & tok_spans) -> server_tokens {
+        llama_tokens toks = common_tokenize(ctx_server.vocab, full_text, /*add_special=*/false, /*parse_special=*/false);
+        std::vector<std::pair<size_t, size_t>> tok_bytes;
+        tok_bytes.reserve(toks.size());
+        size_t pos = 0;
+        for (const llama_token tid : toks) {
+            const std::string piece = common_token_to_piece(ctx_server.vocab, tid, /*special=*/true);
+            tok_bytes.emplace_back(pos, pos + piece.size());
+            pos += piece.size();
+        }
+        tok_spans.clear();
+        tok_spans.reserve(byte_spans.size());
+        for (const auto & bs : byte_spans) {
+            int32_t t0 = -1, t1 = 0;
+            for (int32_t t = 0; t < (int32_t) tok_bytes.size(); ++t) {
+                if (tok_bytes[t].first < bs.second && tok_bytes[t].second > bs.first) {
+                    if (t0 < 0) {
+                        t0 = t;
+                    }
+                    t1 = t + 1;
+                }
+            }
+            if (t0 < 0) {
+                t0 = 0;
+                t1 = 0;
+            }
+            tok_spans.emplace_back(t0, t1);
+        }
+        return server_tokens(toks, false);
+    };
+
+    const std::string req_input_type = body.contains("input_type") && body.at("input_type").is_string()
+        ? body.at("input_type").get<std::string>()
+        : std::string();
+
+    auto tokenize_contextual_entry = [&](const json & p, std::vector<std::pair<int32_t, int32_t>> & spans_out) -> server_tokens {
+        spans_out.clear();
+        if (p.is_array() && !p.empty() && p[0].is_string()) {
+            std::string full_text = meta->contextual_document_prefix;
+            std::vector<std::pair<size_t, size_t>> byte_spans;
+            for (size_t k = 0; k < p.size(); ++k) {
+                if (k > 0) {
+                    full_text += meta->contextual_boundary_marker;
+                }
+                const std::string chunk = p[k].get<std::string>();
+                const size_t s0 = full_text.size();
+                full_text += chunk;
+                byte_spans.emplace_back(s0, full_text.size());
+            }
+            return tokenize_contextual_chunks(full_text, byte_spans, spans_out);
+        }
+        if (p.is_string()) {
+            std::string text = p.get<std::string>();
+            const auto & qp = meta->contextual_query_prefix;
+            const auto & dp = meta->contextual_document_prefix;
+            const auto & bm = meta->contextual_boundary_marker;
+            const bool has_qp = !qp.empty() && text.rfind(qp, 0) == 0;
+            const bool has_dp = !dp.empty() && text.rfind(dp, 0) == 0;
+            if (!has_qp && !has_dp && !req_input_type.empty()) {
+                if (req_input_type == "query" && !qp.empty()) {
+                    text = qp + text;
+                } else if ((req_input_type == "document" || req_input_type == "passage") && !dp.empty()) {
+                    text = dp + text;
+                }
+            }
+            if (!qp.empty() && text.rfind(qp, 0) == 0) {
+                llama_tokens toks = common_tokenize(ctx_server.vocab, qp, /*add_special=*/false, /*parse_special=*/true);
+                llama_tokens body_toks = common_tokenize(ctx_server.vocab, text.substr(qp.size()), /*add_special=*/false, /*parse_special=*/false);
+                toks.insert(toks.end(), body_toks.begin(), body_toks.end());
+                spans_out.emplace_back(0, (int32_t) toks.size());
+                return server_tokens(toks, false);
+            }
+            if (!dp.empty() && text.rfind(dp, 0) == 0) {
+                std::vector<std::pair<size_t, size_t>> byte_spans;
+                size_t cur = dp.size();
+                while (true) {
+                    const size_t next = !bm.empty() ? text.find(bm, cur) : std::string::npos;
+                    if (next == std::string::npos) {
+                        byte_spans.emplace_back(cur, text.size());
+                        break;
+                    }
+                    byte_spans.emplace_back(cur, next);
+                    cur = next + bm.size();
+                }
+                return tokenize_contextual_chunks(text, byte_spans, spans_out);
+            }
+            llama_tokens toks = common_tokenize(ctx_server.vocab, text, /*add_special=*/false, /*parse_special=*/false);
+            spans_out.emplace_back(0, (int32_t) toks.size());
+            return server_tokens(toks, false);
+        }
+        return tokenize_entry(p);
+    };
+
     // dispatch to the appropriate tokenizer based on the shape of the input
     std::vector<server_tokens> tokenized_prompts;
-    if (prompt.is_array() && !json_is_array_and_contains_numbers(prompt)) {
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> tokenized_spans;
+    const bool body_contextual_chunks = use_contextual && body.value("contextual", false)
+        && prompt.is_array() && !prompt.empty() && prompt[0].is_string();
+    if (body_contextual_chunks) {
+        std::vector<std::pair<int32_t, int32_t>> spans;
+        tokenized_prompts.push_back(tokenize_contextual_entry(prompt, spans));
+        tokenized_spans.push_back(std::move(spans));
+    } else if (prompt.is_array() && !json_is_array_and_contains_numbers(prompt)) {
         for (const auto & p : prompt) {
-            tokenized_prompts.push_back(tokenize_entry(p));
+            std::vector<std::pair<int32_t, int32_t>> spans;
+            tokenized_prompts.push_back(use_contextual ? tokenize_contextual_entry(p, spans) : tokenize_entry(p));
+            tokenized_spans.push_back(std::move(spans));
         }
     } else {
-        tokenized_prompts.push_back(tokenize_entry(prompt));
+        std::vector<std::pair<int32_t, int32_t>> spans;
+        tokenized_prompts.push_back(use_contextual ? tokenize_contextual_entry(prompt, spans) : tokenize_entry(prompt));
+        tokenized_spans.push_back(std::move(spans));
     }
     if (tokenized_prompts.empty()) {
         res->error(format_error_response("\"input\" must not be empty", ERROR_TYPE_INVALID_REQUEST));
@@ -6794,10 +6966,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    int embd_normalize = params.embd_normalize;
+    int embd_normalize = (use_contextual && !params.embd_normalize_set) ? -3 : params.embd_normalize;
     if (body.count("embd_normalize") != 0) {
         embd_normalize = body.at("embd_normalize").get<int>();
-        if (meta->pooling_type == LLAMA_POOLING_TYPE_NONE) {
+        if (meta->pooling_type == LLAMA_POOLING_TYPE_NONE && !use_contextual) {
             SRV_DBG("embd_normalize is not supported by pooling type %d, ignoring it\n", meta->pooling_type);
         }
     }
@@ -6810,8 +6982,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         for (size_t i = 0; i < tokenized_prompts.size(); i++) {
             server_task task = server_task(SERVER_TASK_TYPE_EMBEDDING);
 
-            task.id     = rd.get_new_id();
-            task.tokens = std::move(tokenized_prompts[i]);
+            task.id         = rd.get_new_id();
+            task.tokens     = std::move(tokenized_prompts[i]);
+            task.embd_spans = std::move(tokenized_spans[i]);
 
             // OAI-compat
             task.params.res_type = res_type;

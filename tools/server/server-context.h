@@ -31,6 +31,12 @@ struct server_context_meta {
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;
 
+    // optional contextual embedding metadata (pplx.contextual.*)
+    bool        contextual_embed = false;
+    std::string contextual_query_prefix;
+    std::string contextual_document_prefix;
+    std::string contextual_boundary_marker;
+
     // chat params
     server_chat_params & chat_params;
     std::map<std::string, bool> chat_template_caps;

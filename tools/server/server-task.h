@@ -221,6 +221,9 @@ struct server_task {
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
 
+    // used by SERVER_TASK_TYPE_EMBEDDING (contextual per-chunk token spans [start, end))
+    std::vector<std::pair<int32_t, int32_t>> embd_spans;
+
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 

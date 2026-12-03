@@ -1490,6 +1490,13 @@ json server_task_result_embd::to_json_non_oaicompat() {
 }
 
 json server_task_result_embd::to_json_oaicompat() {
+    if (embedding.size() > 1) {
+        return json {
+            {"index",            index},
+            {"embeddings",       embedding},
+            {"tokens_evaluated", n_tokens},
+        };
+    }
     return json {
         {"index",            index},
         {"embedding",        embedding[0]},

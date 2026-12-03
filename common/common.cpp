@@ -1915,6 +1915,31 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
 //
 
 void common_embd_normalize(const float * inp, float * out, int n, int embd_norm) {
+    if (embd_norm == -2) {
+        for (int i = 0; i < n; i++) {
+            out[i] = std::tanh(inp[i]);
+        }
+        return;
+    }
+    if (embd_norm == -3) {
+        for (int i = 0; i < n; i++) {
+            out[i] = std::clamp(std::round(std::tanh(inp[i]) * 127.0f), -128.0f, 127.0f);
+        }
+        return;
+    }
+    if (embd_norm == -4) {
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            out[i] = std::tanh(inp[i]);
+            sum += (double) out[i] * (double) out[i];
+        }
+        const float norm = sum > 0.0 ? (float) (1.0 / std::sqrt(sum)) : 0.0f;
+        for (int i = 0; i < n; i++) {
+            out[i] *= norm;
+        }
+        return;
+    }
+
     double sum = 0.0;
 
     switch (embd_norm) {

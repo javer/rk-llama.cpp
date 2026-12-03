@@ -1569,27 +1569,33 @@ json format_embeddings_response_oaicompat(
     json data = json::array();
     int32_t n_tokens = 0;
     int i = 0;
-    for (const auto & elem : embeddings) {
-        json embedding_obj;
-
+    auto push_vec = [&](const json & vec_json) {
         if (use_base64) {
-            const auto& vec = json_value(elem, "embedding", json::array()).get<std::vector<float>>();
-            const char* data_ptr = reinterpret_cast<const char*>(vec.data());
+            const auto & vec = vec_json.get<std::vector<float>>();
+            const char * data_ptr = reinterpret_cast<const char *>(vec.data());
             size_t data_size = vec.size() * sizeof(float);
-            embedding_obj = {
+            data.push_back(json {
                 {"embedding", base64::encode(data_ptr, data_size)},
                 {"index", i++},
                 {"object", "embedding"},
                 {"encoding_format", "base64"}
-            };
+            });
         } else {
-            embedding_obj = {
-                {"embedding", json_value(elem, "embedding", json::array())},
+            data.push_back(json {
+                {"embedding", vec_json},
                 {"index", i++},
                 {"object", "embedding"}
-            };
+            });
         }
-        data.push_back(embedding_obj);
+    };
+    for (const auto & elem : embeddings) {
+        if (elem.contains("embeddings") && elem.at("embeddings").is_array()) {
+            for (const auto & vec_json : elem.at("embeddings")) {
+                push_vec(vec_json);
+            }
+        } else {
+            push_vec(json_value(elem, "embedding", json::array()));
+        }
 
         n_tokens += json_value(elem, "tokens_evaluated", 0);
     }
