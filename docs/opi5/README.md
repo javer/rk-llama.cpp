@@ -1,4 +1,4 @@
-> Current status (2026-12-03, `626156cbc`): 合并上游 `2280f0fd1` + `librknnrt 2.5.0`；`Q8_0` 默认走 `W8A8_HADAMARD`，权重 matmul 固定 `{32, 128, 256}` 三桶；原生支持单文件 GGUF 跑 `pplx-embed-v2-context-0.6b`（Qwen3.5-0.6B 混合 GDN+双向 FA，内嵌 `cls.output.weight` + `pplx.contextual.*` 元数据，`pooling=none` 跳过 `lm_head`、`tanh` 归一化、分段均值池化）；CPU 侧完成零转置 `CONCAT`/`SSM_CONV`、NEON `RMS_NORM`/`GATED_DELTA_NET`/`dequant C` 及 FA V 预打包 + 无分支 softmax 优化（4K 669–673 tok/s、2K 923–955 tok/s）。`FA_POOL` 与 `FAST_EXP` 仍为 opt-in；早期可靠性修复见 [2026-10-05 reliability notes](reliability-20261005.md)。
+> Current status (2026-12-03, `626156cbc`): 合并上游 `2280f0fd1` + `librknnrt 2.5.0`；`Q8_0` 默认走 `W8A8_HADAMARD`，权重 matmul 固定 `{32, 128, 256}` 三桶；原生支持单文件 GGUF 跑 `pplx-embed-v2-context-0.6b`（Qwen3.5-0.6B 混合 GDN+双向 FA，内嵌 `cls.output.weight` + `pplx.contextual.*` 元数据，`pooling=none` 跳过 `lm_head`、`tanh` 归一化、分段均值池化）；CPU 侧完成零转置 `CONCAT`/`SSM_CONV`、NEON `RMS_NORM`/`GATED_DELTA_NET`/`dequant C` 及 FA V 预打包 + 无分支 softmax 优化（配合 `policy0=performance` 锁 DSU 1.8 GHz + 大核 `schedutil` 后：525 tok 1016 tok/s、2K 947 tok/s、4K 769 tok/s / 4.99 s）。`FA_POOL` 与 `FAST_EXP` 仍为 opt-in；早期可靠性修复见 [2026-10-05 reliability notes](reliability-20261005.md)。
 
 # Orange Pi 5 (RK3588S) 上的 NPU 加速 embedding：ggml-rknpu2 优化分支
 
@@ -97,6 +97,7 @@ curl -s http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' 
   - Unit：`~/.config/systemd/user/pplx-embed.service`（`enabled`，`CPUAffinity=4 5 6 7`，`LimitNOFILE=65536`，`Restart=on-failure`）
   - 启动参数：`--embedding --pooling none -ngl 0 -c 4096 -b 4096 -ub 4096 -np 1 --kv-unified -t 4 --host 0.0.0.0 --port 8310`
   - 环境变量（`~/.config/pplx-embed.env`）：`RKNPU_HYBRID=W8A8_HADAMARD`、`RKNPU_FA=1`、`RKNPU_FA_MAX_CTX=512`、`GGML_GDN_MODE=3`、`LD_LIBRARY_PATH=/home/liyifan/services/pplx-embed/current/bin`
+  - **RK3588 CPU 调频策略（关键）**：`/etc/default/cpufrequtils` 设 `GOVERNOR=schedutil`，并经 `/etc/systemd/system/rk3588-dsu-governor.service`（`After=armbian-hardware-optimize.service`）设为 **`policy0=performance` + `policy4/6=schedutil`**。因 RK3588 共享 3 MB L3/DSU 总线时钟（`scmi_clk_dsu`）与小核 `policy0` 联动，而 `llama-server` 绑在 CPU 4–7 导致小核空载；若 `policy0` 掉回 408 MHz，`scmi_clk_dsu` 会跌至 396 MHz 使全档位掉速 30–50%（且在 `ondemand` 下造成 500 tok 650↔1050 tok/s 剧烈抖动）。锁 `policy0=performance` 可常驻 `scmi_clk_dsu=1.8 GHz` 且大核仍保留空载 408 MHz 省电
   - 接口示例（OpenAI `/v1/embeddings`，零适配器，默认输出 `-3` 即 Perplexity 官方 `round(tanh·127)`）：
     ```sh
     # Query（支持 input_type=query 或 "[Q] " 前缀，两者逐位一致）
@@ -288,7 +289,8 @@ Qwen3.5 的精确折叠须注意：`Qwen3_5RMSNorm` 有效系数为 `1 + weight`
 | 跳过 `lm_head` 后（优化前基线，`1259841e1`） | 515 tok/s (1.03 s) | 412 tok/s (4.89 s) | 343 tok/s (11.44 s) | `CONCAT` 单核 24 KB 跨步占 CPU 49.7%（6.23 s/24 次）；NPU 占比 40.8% |
 | 零转置 `CONCAT`/`SSM_CONV` + NEON `RMS_NORM`/`dequant C` + Mode 1（`b992c64ba`） | 802–912 tok/s | 630 tok/s | 568–610 tok/s (6.43–6.92 s) | `CONCAT` 347 ms、`SSM_CONV` 380 ms、`RMS_NORM` 758 ms；NPU 占比 62.0% |
 | + `GGML_GDN_MODE=3`（纯 FP16 NEON `fmla.8h`） | 678–1010 tok/s | 641–785 tok/s | 571–643 tok/s (6.11–6.24 s) | `GATED_DELTA_NET` 降到 1.91 s（仅占 E2E **9.2%**），4K 对 FP32 余弦 0.999896 raw / 0.999748 int8 |
-| **+ FA V 预打包复用 + FP16 `vmaxq_f16` + 无分支 `v_expf_neg`（`626156cbc`，现线上）** | **666–700 tok/s** | **923–955 tok/s (2.13 s)** | **669–673 tok/s (5.83 s)** | `FA bind+B fill` 3211→488 thr-ms (−85%)、`softmax max` −49%、`exp+P` −32%；17 笔总墙钟 20.65→17.88 s (−13.4%)；`FA_CHECK=3` 全部 `cos=1.000000` |
+| + FA V 预打包复用 + FP16 `vmaxq_f16` + 无分支 `v_expf_neg`（`626156cbc`，`ondemand` 态） | 666–1059 tok/s | 923–955 tok/s (2.13 s) | 669–673 tok/s (5.83 s) | `FA bind+B fill` 3211→488 thr-ms (−85%)、`softmax max` −49%、`exp+P` −32%；17 笔总墙钟 20.65→17.88 s (−13.4%)；`FA_CHECK=3` 全部 `cos=1.000000`；525 tok 抖动来自小核空闲触发 `scmi_clk_dsu` 396↔1800 MHz 切换 |
+| **+ RK3588 混合调频（`policy0=performance` + 大核 `policy4/6=schedutil`，现线上）** | **903–1016 tok/s (0.52 s)** | **947 tok/s (2.10 s)** | **769 tok/s (4.99 s)** | `scmi_clk_dsu` 锁定 1.8 GHz（对比全核 `schedutil` 仅 396 MHz 时的 632/623/557 tok/s 提升 +38%~+58%），同时大核空载保持 408 MHz |
 
 - **内存实测（`-c 4096 -b 4096 -ub 4096`）**：空载 RSS **1.27 GiB**（`RssAnon` 561 MiB + `RssFile` 501 MiB + `RssShmem` 238 MiB），跑完 3924 tok 满载峰值 `VmHWM` **1.90 GiB**，整机剩余 `MemAvailable` 4.39 GiB。
 - **本轮新增判死/不采纳清单**：
