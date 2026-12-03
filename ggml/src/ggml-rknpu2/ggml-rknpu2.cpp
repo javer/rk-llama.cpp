@@ -1450,6 +1450,22 @@ static inline bool bind(Ctx * c, rknn_tensor_mem * a, rknn_tensor_mem * b, rknn_
     if (c->bC != cc) { if (rknn_matmul_set_io_mem(c->ctx, cc, &c->io.C) < 0) return false; c->bC = cc; }
     return true;
 }
+// Branchless fp32 exp for softmax inputs x <= 0: clamping at -87 keeps |n| <= 126 always
+// (exp(-87) = 1.6e-38 rounds to exact fp16 0.0) and avoids vpaddd_u64 + branch stalls.
+inline static float32x4_t v_expf_neg(float32x4_t x) {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    const float32x4_t r = vdupq_n_f32(0x1.8p23f);
+    const float32x4_t z = vfmaq_f32(r, x, vdupq_n_f32(0x1.715476p+0f));
+    const float32x4_t n = vsubq_f32(z, r);
+    const float32x4_t b = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(0x1.62e4p-1f)), n, vdupq_n_f32(0x1.7f7d1cp-20f));
+    const uint32x4_t e = vshlq_n_u32(vreinterpretq_u32_f32(z), 23);
+    const float32x4_t k = vreinterpretq_f32_u32(vaddq_u32(e, vreinterpretq_u32_f32(vdupq_n_f32(1))));
+    const float32x4_t u = vmulq_f32(b, b);
+    const float32x4_t j = vfmaq_f32(vmulq_f32(vdupq_n_f32(0x1.ffffecp-1f), b),
+        vfmaq_f32(vfmaq_f32(vdupq_n_f32(0x1.fffdb6p-2f), vdupq_n_f32(0x1.555e66p-3f), b),
+                  vfmaq_f32(vdupq_n_f32(0x1.573e2ep-5f), vdupq_n_f32(0x1.0e4020p-7f), b), u), u);
+    return vfmaq_f32(k, j, k);
+}
 inline static float32x4_t v_expf(float32x4_t x) {   // same as ggml_v_expf
     const float32x4_t r = vdupq_n_f32(0x1.8p23f);
     const float32x4_t z = vfmaq_f32(r, x, vdupq_n_f32(0x1.715476p+0f));
@@ -1646,7 +1662,12 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
         for (int g = 0; g < Hkv; g++) jobs.push_back({r0, mtc, mtp, g, k1 - k0, k0});
         r0 += mtc;
     }
-    std::stable_sort(jobs.begin(), jobs.end(), [](const Job & a, const Job & b){ return (long)a.Nq * a.mtp > (long)b.Nq * b.mtp; });
+    std::stable_sort(jobs.begin(), jobs.end(), [](const Job & a, const Job & b){
+        const long wa = (long)a.Nq * a.mtp, wb = (long)b.Nq * b.mtp;
+        if (wa != wb) return wa > wb;
+        if (a.g != b.g) return a.g < b.g;
+        return a.k0 < b.k0;
+    });
     if (jobs.empty()) return GGML_STATUS_SUCCESS;
 
     // ---- 3. buffers ----
@@ -1657,9 +1678,13 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
     if ((int)shaped_tbs.size() < nthr) shaped_tbs.resize(nthr);
     std::map<int, int> buffer_shapes;
     for (const auto & jb : jobs) buffer_shapes[ratio * jb.mtp] = std::max(buffer_shapes[ratio * jb.mtp], jb.Nq);
+    int vnat_pre_Nq = 0;
+    if (nat) {
+        for (const auto & jb : jobs) if (jb.k0 == 0 && jb.Nq > vnat_pre_Nq) vnat_pre_Nq = jb.Nq;
+    }
     for (int g = 0; g < Hkv; g++) {
         if (!ensure(kbuf[g], (size_t)buffer_kv * D * 2)) return GGML_STATUS_FAILED;                   // native K blocks or legacy K rows
-        if (!nat && !ensure(vbuf[g], (size_t)buffer_kv * D * 2)) return GGML_STATUS_FAILED;            // legacy-only
+        if ((!nat || vnat_pre_Nq > 0) && !ensure(vbuf[g], (size_t)buffer_kv * D * 2)) return GGML_STATUS_FAILED;
     }
     // Native A/C layouts depend on M. Do not bind the same DMA buffers to contexts with different row counts.
     for (const auto & sp : buffer_shapes) for (int t = 0; t < nthr; t++) {
@@ -1712,11 +1737,15 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
                 if (!get_ctx(sp.first, D, sp.second, RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT16, nat ? 1 : 2, t) || !get_ctx(sp.first, sp.second, D, RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32, nat ? 1 : 0, t)) return GGML_STATUS_FAILED;
             }
     }
-    // ---- 4. gather per-KV-head K/V from the (strided) F16 cache: native K layout, or legacy plain rows ----
+    // ---- 4. gather per-KV-head K/V from the (strided) F16 cache: native K & V layout, or legacy plain rows ----
     if (nat) {
+        const int n_tasks = vnat_pre_Nq > 0 ? 2 * Hkv : Hkv;
         #pragma omp parallel for schedule(static)
-        for (int g = 0; g < Hkv; g++) knat_fill(k, g, nkv, D, (__fp16 *)kbuf[g].m->virt_addr);
-        for (int g = 0; g < Hkv; g++) if (rknn_mem_sync(anyctx->ctx, kbuf[g].m, RKNN_MEMORY_SYNC_TO_DEVICE) < 0) return GGML_STATUS_FAILED;
+        for (int x = 0; x < n_tasks; x++) {
+            if (x < Hkv) knat_fill(k, x, nkv, D, (__fp16 *)kbuf[x].m->virt_addr);
+            else         vnat_fill(v, x - Hkv, 0, vnat_pre_Nq, D, (__fp16 *)vbuf[x - Hkv].m->virt_addr);
+        }
+        // kbuf/vbuf are host-side staging sources copied into per-thread b.ks/b.vs; no device sync needed on shared bufs
     } else {
         #pragma omp parallel for schedule(static)
         for (int x = 0; x < 2 * Hkv; x++) {
@@ -1738,10 +1767,15 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
     std::atomic<int> next{use_pool ? nthr : 0};
     std::atomic<bool> failed{false};
     std::vector<std::array<double, F_N>> tacc(nthr);
+    static const bool fast_exp = [] { const char * e = std::getenv("RKNPU_FA_FAST_EXP"); return e && std::atoi(e) != 0; }();
     auto worker = [&](int tid) {
         std::array<double, F_N> & ta = tacc[tid]; ta.fill(0.0);
         const float32x4_t ninf = vdupq_n_f32(-INFINITY), zero = vdupq_n_f32(0.f), vs = vdupq_n_f32(scale);
         const int32x4_t lane = {0, 1, 2, 3};
+        // Per-node per-TB staged (g, k0, Nq): within one FA node, consecutive jobs on the same KV head/window
+        // reuse this thread's already-staged & synced private b.ks/b.vs (zero cross-layer or cross-thread sharing).
+        std::map<TB *, std::tuple<int, int, int>> staged;
+        std::vector<float16x8_t> mx8;
         bool first_job = true;
         for (;;) {
             // Give each slot its first job before sharing the remaining work across cores.
@@ -1772,20 +1806,21 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
             const int k0 = jb.k0;   // S/P column j <-> key k0 + j
             rknn_tensor_mem * kb = kbuf[jb.g].m, * vb = vbuf[jb.g].m;
             if (nat) {
-                {   // K is staged into this thread's buffer for EVERY job. Binding the shared kbuf[g] dma-buf as B
-                    // makes the runtime re-sync it inside rknn_matmul_run, which intermittently fails (EINVAL ->
-                    // "failed to submit") while another driver thread has the same dma-buf attached to an in-flight
-                    // submit (multi-tile nodes run several jobs per KV head concurrently). With per-thread staging
-                    // the B binding never changes after the first bind, so the shared buffer is never attached to a
-                    // matmul context at all. Blocks are 16-key aligned; k0 and Nq are bucket-aligned multiples of 16.
+                const auto want = std::make_tuple(jb.g, k0, Nq);
+                auto sit = staged.find(&b);
+                if (sit == staged.end() || sit->second != want) {
                     const size_t blk = (size_t)(D / 32) * 512 * 2;
                     memcpy(b.ks.m->virt_addr, (const char *)kb->virt_addr + (size_t)(k0 / 16) * blk, (size_t)(Nq / 16) * blk);
                     if (rknn_mem_sync(cq->ctx, b.ks.m, RKNN_MEMORY_SYNC_TO_DEVICE) < 0) { failed = true; break; }
-                    kb = b.ks.m;
+                    if (k0 == 0 && Nq == vnat_pre_Nq) {
+                        memcpy(b.vs.m->virt_addr, vbuf[jb.g].m->virt_addr, (size_t)Nq * D * 2);
+                    } else {
+                        vnat_fill(v, jb.g, k0, Nq, D, (__fp16 *)b.vs.m->virt_addr);
+                    }
+                    if (rknn_mem_sync(cv->ctx, b.vs.m, RKNN_MEMORY_SYNC_TO_DEVICE) < 0) { failed = true; break; }
+                    staged[&b] = want;
                 }
-                // PV's native layout depends on Nq, so every PV job interleaves its own V window from the cache
-                vnat_fill(v, jb.g, k0, Nq, D, (__fp16 *)b.vs.m->virt_addr);
-                if (rknn_mem_sync(cv->ctx, b.vs.m, RKNN_MEMORY_SYNC_TO_DEVICE) < 0) { failed = true; break; }
+                kb = b.ks.m;
                 vb = b.vs.m;
             } else if (k0 > 0 || (adaptive && Nq < NB)) {
                 // Short B windows use shape-specific buffers even at offset zero; do not bind an oversized KV cache.
@@ -1809,66 +1844,171 @@ static enum ggml_status rknpu_fa_compute(const ggml_tensor * dst) {
             // RK3588, C-write bandwidth halves); logits carry enough fp16 significand at attention scale
             // (probe: max err 0 vs fp32-out on QK shapes). Max/exp stay in fp32 NEON after an f16->f32 widen.
             const __fp16 * S = (const __fp16 *)b.s.m->virt_addr; __fp16 * P = (__fp16 *)b.s.m->virt_addr;   // in-place: P overwrites S
-            // Each job scans new logits; mx4 holds the previous job's softmax offset.
-            for (int r = 0; r < M; r++) b.mx4[r] = ninf;
             auto row_tok = [&](int r, int & t) -> bool { const int i = r % jb.mtp; t = jb.r0 + i; return i < jb.mtc; };
-            for (int n8 = 0; n8 < Nq / 8; n8++) {
-                const int j0 = n8 * 8;
-                const __fp16 * Sb = S + (size_t)n8 * M * 8;
-                for (int r = 0; r < M; r++) {
-                    int t; if (!row_tok(r, t) || !row_clean[t]) continue;
-                    const int lo = row_lo[t] - k0, hi = row_hi[t] - k0;
-                    if (j0 > hi || j0 + 7 < lo) continue;
-                    const float16x8_t s8 = vld1q_f16(Sb + (size_t)r * 8);
-                    float32x4_t x0 = vcvt_f32_f16(vget_low_f16(s8)), x1 = vcvt_f32_f16(vget_high_f16(s8));
-                    if (j0 < lo || j0 + 7 > hi) {
-                        const int32x4_t j0v = vaddq_s32(lane, vdupq_n_s32(j0)), j1v = vaddq_s32(lane, vdupq_n_s32(j0 + 4));
-                        const int32x4_t lov = vdupq_n_s32(lo), hiv = vdupq_n_s32(hi);
-                        x0 = vbslq_f32(vandq_u32(vcgeq_s32(j0v, lov), vcleq_s32(j0v, hiv)), x0, ninf);
-                        x1 = vbslq_f32(vandq_u32(vcgeq_s32(j1v, lov), vcleq_s32(j1v, hiv)), x1, ninf);
-                    }
-                    b.mx4[r] = vmaxq_f32(vmaxq_f32(b.mx4[r], x0), x1);
+            bool uniform_clean = (jb.mtc == jb.mtp) && (M % 4 == 0);
+            int u_lo = 0, u_hi = -1;
+            if (uniform_clean) {
+                u_lo = row_lo[jb.r0] - k0; u_hi = row_hi[jb.r0] - k0;
+                for (int i = 0; i < jb.mtc; i++) {
+                    const int t = jb.r0 + i;
+                    if (!row_clean[t] || row_lo[t] - k0 != u_lo || row_hi[t] - k0 != u_hi) { uniform_clean = false; break; }
                 }
             }
-            for (int r = 0; r < M; r++) { const float m = vmaxvq_f32(b.mx4[r]); b.mx4[r] = vdupq_n_f32(std::isinf(m) ? 0.f : -m * scale); b.sm4[r] = zero; }
-            double t3b = prof ? rknpu_prof::now_ms() : 0;
-            for (int n8 = 0; n8 < Nq / 8; n8++) {
-                const int j0 = n8 * 8;
-                const __fp16 * Sb = S + (size_t)n8 * M * 8;
-                __fp16 * Pb = P + (size_t)n8 * M * 8;
-                for (int r = 0; r < M; r++) {
-                    int t; const bool valid = row_tok(r, t);
-                    if (!valid || !row_clean[t] || j0 > row_hi[t] - k0 || j0 + 7 < row_lo[t] - k0) { vst1q_f16(Pb + (size_t)r * 8, vdupq_n_f16(0)); continue; }
-                    const int lo = row_lo[t] - k0, hi = row_hi[t] - k0;
-                    const float16x8_t s8 = vld1q_f16(Sb + (size_t)r * 8);
-                    float16x8_t e8;
-                    static const bool fast_exp = [] { const char * e = std::getenv("RKNPU_FA_FAST_EXP"); return e && std::atoi(e) != 0; }();
-                    if (fast_exp) {
-                        e8 = v_exp8_f16(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs),
-                                        vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs));
-                        if (j0 < lo || j0 + 7 > hi) {
-                            const int16x8_t j8 = vaddq_s16(vdupq_n_s16(j0), (int16x8_t) {0,1,2,3,4,5,6,7});
-                            e8 = vbslq_f16(vandq_u16(vcgeq_s16(j8, vdupq_n_s16(lo)), vcleq_s16(j8, vdupq_n_s16(hi))), e8, vdupq_n_f16(0.f));
+            double t3b = 0, t3c = 0;
+            if (uniform_clean) {
+                // Fast branchless path for full clean tiles with identical key span (100% of interior bidirectional jobs):
+                // Pass 1 uses exact fp16 vmaxq_f16 (strictly monotonic with fp32), Pass 2 uses branchless v_expf_neg / v_exp8_f16.
+                if ((int)mx8.size() < M) mx8.resize(M);
+                const float16x8_t ninf16 = vdupq_n_f16((__fp16)(-INFINITY));
+                const float16x8_t zero16 = vdupq_n_f16((__fp16)0.0f);
+                const int16x8_t lane16 = {0, 1, 2, 3, 4, 5, 6, 7};
+                for (int r = 0; r < M; r++) mx8[r] = ninf16;
+                for (int n8 = 0; n8 < Nq / 8; n8++) {
+                    const int j0 = n8 * 8;
+                    if (j0 > u_hi || j0 + 7 < u_lo) continue;
+                    const __fp16 * Sb = S + (size_t)n8 * M * 8;
+                    if (j0 >= u_lo && j0 + 7 <= u_hi) {
+                        for (int r = 0; r < M; r += 4) {
+                            mx8[r + 0] = vmaxq_f16(mx8[r + 0], vld1q_f16(Sb + (size_t)(r + 0) * 8));
+                            mx8[r + 1] = vmaxq_f16(mx8[r + 1], vld1q_f16(Sb + (size_t)(r + 1) * 8));
+                            mx8[r + 2] = vmaxq_f16(mx8[r + 2], vld1q_f16(Sb + (size_t)(r + 2) * 8));
+                            mx8[r + 3] = vmaxq_f16(mx8[r + 3], vld1q_f16(Sb + (size_t)(r + 3) * 8));
                         }
-                        // sum accumulates the exact fp16 values PV will read (numerator/denominator consistency)
-                        b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(vcvt_f32_f16(vget_low_f16(e8)), vcvt_f32_f16(vget_high_f16(e8))));
-                        vst1q_f16(Pb + (size_t)r * 8, e8);
+                    } else {
+                        const int16x8_t j8 = vaddq_s16(vdupq_n_s16((int16_t)j0), lane16);
+                        const uint16x8_t m16 = vandq_u16(vcgeq_s16(j8, vdupq_n_s16((int16_t)u_lo)), vcleq_s16(j8, vdupq_n_s16((int16_t)u_hi)));
+                        for (int r = 0; r < M; r++) {
+                            mx8[r] = vmaxq_f16(mx8[r], vbslq_f16(m16, vld1q_f16(Sb + (size_t)r * 8), ninf16));
+                        }
+                    }
+                }
+                for (int r = 0; r < M; r++) {
+                    const float32x4_t m4 = vmaxq_f32(vcvt_f32_f16(vget_low_f16(mx8[r])), vcvt_f32_f16(vget_high_f16(mx8[r])));
+                    const float m = vmaxvq_f32(m4);
+                    b.mx4[r] = vdupq_n_f32(std::isinf(m) ? 0.f : -m * scale);
+                    b.sm4[r] = zero;
+                }
+                t3b = prof ? rknpu_prof::now_ms() : 0;
+                for (int n8 = 0; n8 < Nq / 8; n8++) {
+                    const int j0 = n8 * 8;
+                    const __fp16 * Sb = S + (size_t)n8 * M * 8;
+                    __fp16 * Pb = P + (size_t)n8 * M * 8;
+                    if (j0 > u_hi || j0 + 7 < u_lo) {
+                        memset(Pb, 0, (size_t)M * 16);
                         continue;
                     }
-                    float32x4_t e0 = v_expf(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs));
-                    float32x4_t e1 = v_expf(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs));
-                    if (j0 < lo || j0 + 7 > hi) {
+                    if (j0 >= u_lo && j0 + 7 <= u_hi) {
+                        if (fast_exp) {
+                            for (int r = 0; r < M; r += 2) {
+                                const float16x8_t s0 = vld1q_f16(Sb + (size_t)(r + 0) * 8);
+                                const float16x8_t s1 = vld1q_f16(Sb + (size_t)(r + 1) * 8);
+                                const float16x8_t e0 = v_exp8_f16(vfmaq_f32(b.mx4[r + 0], vcvt_f32_f16(vget_low_f16(s0)), vs),
+                                                                  vfmaq_f32(b.mx4[r + 0], vcvt_f32_f16(vget_high_f16(s0)), vs));
+                                const float16x8_t e1 = v_exp8_f16(vfmaq_f32(b.mx4[r + 1], vcvt_f32_f16(vget_low_f16(s1)), vs),
+                                                                  vfmaq_f32(b.mx4[r + 1], vcvt_f32_f16(vget_high_f16(s1)), vs));
+                                b.sm4[r + 0] = vaddq_f32(b.sm4[r + 0], vaddq_f32(vcvt_f32_f16(vget_low_f16(e0)), vcvt_f32_f16(vget_high_f16(e0))));
+                                b.sm4[r + 1] = vaddq_f32(b.sm4[r + 1], vaddq_f32(vcvt_f32_f16(vget_low_f16(e1)), vcvt_f32_f16(vget_high_f16(e1))));
+                                vst1q_f16(Pb + (size_t)(r + 0) * 8, e0);
+                                vst1q_f16(Pb + (size_t)(r + 1) * 8, e1);
+                            }
+                        } else {
+                            for (int r = 0; r < M; r += 2) {
+                                const float16x8_t s0 = vld1q_f16(Sb + (size_t)(r + 0) * 8);
+                                const float16x8_t s1 = vld1q_f16(Sb + (size_t)(r + 1) * 8);
+                                const float32x4_t e00 = v_expf_neg(vfmaq_f32(b.mx4[r + 0], vcvt_f32_f16(vget_low_f16(s0)), vs));
+                                const float32x4_t e01 = v_expf_neg(vfmaq_f32(b.mx4[r + 0], vcvt_f32_f16(vget_high_f16(s0)), vs));
+                                const float32x4_t e10 = v_expf_neg(vfmaq_f32(b.mx4[r + 1], vcvt_f32_f16(vget_low_f16(s1)), vs));
+                                const float32x4_t e11 = v_expf_neg(vfmaq_f32(b.mx4[r + 1], vcvt_f32_f16(vget_high_f16(s1)), vs));
+                                b.sm4[r + 0] = vaddq_f32(b.sm4[r + 0], vaddq_f32(e00, e01));
+                                b.sm4[r + 1] = vaddq_f32(b.sm4[r + 1], vaddq_f32(e10, e11));
+                                vst1q_f16(Pb + (size_t)(r + 0) * 8, vcombine_f16(vcvt_f16_f32(e00), vcvt_f16_f32(e01)));
+                                vst1q_f16(Pb + (size_t)(r + 1) * 8, vcombine_f16(vcvt_f16_f32(e10), vcvt_f16_f32(e11)));
+                            }
+                        }
+                    } else {
+                        const int16x8_t j8 = vaddq_s16(vdupq_n_s16((int16_t)j0), lane16);
+                        const uint16x8_t m16 = vandq_u16(vcgeq_s16(j8, vdupq_n_s16((int16_t)u_lo)), vcleq_s16(j8, vdupq_n_s16((int16_t)u_hi)));
                         const int32x4_t j0v = vaddq_s32(lane, vdupq_n_s32(j0)), j1v = vaddq_s32(lane, vdupq_n_s32(j0 + 4));
-                        const int32x4_t lov = vdupq_n_s32(lo), hiv = vdupq_n_s32(hi);
-                        e0 = vbslq_f32(vandq_u32(vcgeq_s32(j0v, lov), vcleq_s32(j0v, hiv)), e0, zero);
-                        e1 = vbslq_f32(vandq_u32(vcgeq_s32(j1v, lov), vcleq_s32(j1v, hiv)), e1, zero);
+                        const uint32x4_t m0 = vandq_u32(vcgeq_s32(j0v, vdupq_n_s32(u_lo)), vcleq_s32(j0v, vdupq_n_s32(u_hi)));
+                        const uint32x4_t m1 = vandq_u32(vcgeq_s32(j1v, vdupq_n_s32(u_lo)), vcleq_s32(j1v, vdupq_n_s32(u_hi)));
+                        for (int r = 0; r < M; r++) {
+                            const float16x8_t s8 = vld1q_f16(Sb + (size_t)r * 8);
+                            if (fast_exp) {
+                                float16x8_t e8 = v_exp8_f16(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs),
+                                                            vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs));
+                                e8 = vbslq_f16(m16, e8, zero16);
+                                b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(vcvt_f32_f16(vget_low_f16(e8)), vcvt_f32_f16(vget_high_f16(e8))));
+                                vst1q_f16(Pb + (size_t)r * 8, e8);
+                            } else {
+                                float32x4_t e0 = vbslq_f32(m0, v_expf_neg(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs)), zero);
+                                float32x4_t e1 = vbslq_f32(m1, v_expf_neg(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs)), zero);
+                                b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(e0, e1));
+                                vst1q_f16(Pb + (size_t)r * 8, vcombine_f16(vcvt_f16_f32(e0), vcvt_f16_f32(e1)));
+                            }
+                        }
                     }
-                    b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(e0, e1));
-                    vst1q_f16(Pb + (size_t)r * 8, vcombine_f16(vcvt_f16_f32(e0), vcvt_f16_f32(e1)));
                 }
+                for (int r = 0; r < M; r++) { const float s = vaddvq_f32(b.sm4[r]); b.inv[r] = s > 0.f ? 1.0f / s : 0.f; }
+                t3c = prof ? rknpu_prof::now_ms() : 0;
+            } else {
+                // Each job scans new logits; mx4 holds the previous job's softmax offset.
+                for (int r = 0; r < M; r++) b.mx4[r] = ninf;
+                for (int n8 = 0; n8 < Nq / 8; n8++) {
+                    const int j0 = n8 * 8;
+                    const __fp16 * Sb = S + (size_t)n8 * M * 8;
+                    for (int r = 0; r < M; r++) {
+                        int t; if (!row_tok(r, t) || !row_clean[t]) continue;
+                        const int lo = row_lo[t] - k0, hi = row_hi[t] - k0;
+                        if (j0 > hi || j0 + 7 < lo) continue;
+                        const float16x8_t s8 = vld1q_f16(Sb + (size_t)r * 8);
+                        float32x4_t x0 = vcvt_f32_f16(vget_low_f16(s8)), x1 = vcvt_f32_f16(vget_high_f16(s8));
+                        if (j0 < lo || j0 + 7 > hi) {
+                            const int32x4_t j0v = vaddq_s32(lane, vdupq_n_s32(j0)), j1v = vaddq_s32(lane, vdupq_n_s32(j0 + 4));
+                            const int32x4_t lov = vdupq_n_s32(lo), hiv = vdupq_n_s32(hi);
+                            x0 = vbslq_f32(vandq_u32(vcgeq_s32(j0v, lov), vcleq_s32(j0v, hiv)), x0, ninf);
+                            x1 = vbslq_f32(vandq_u32(vcgeq_s32(j1v, lov), vcleq_s32(j1v, hiv)), x1, ninf);
+                        }
+                        b.mx4[r] = vmaxq_f32(vmaxq_f32(b.mx4[r], x0), x1);
+                    }
+                }
+                for (int r = 0; r < M; r++) { const float m = vmaxvq_f32(b.mx4[r]); b.mx4[r] = vdupq_n_f32(std::isinf(m) ? 0.f : -m * scale); b.sm4[r] = zero; }
+                t3b = prof ? rknpu_prof::now_ms() : 0;
+                for (int n8 = 0; n8 < Nq / 8; n8++) {
+                    const int j0 = n8 * 8;
+                    const __fp16 * Sb = S + (size_t)n8 * M * 8;
+                    __fp16 * Pb = P + (size_t)n8 * M * 8;
+                    for (int r = 0; r < M; r++) {
+                        int t; const bool valid = row_tok(r, t);
+                        if (!valid || !row_clean[t] || j0 > row_hi[t] - k0 || j0 + 7 < row_lo[t] - k0) { vst1q_f16(Pb + (size_t)r * 8, vdupq_n_f16(0)); continue; }
+                        const int lo = row_lo[t] - k0, hi = row_hi[t] - k0;
+                        const float16x8_t s8 = vld1q_f16(Sb + (size_t)r * 8);
+                        float16x8_t e8;
+                        if (fast_exp) {
+                            e8 = v_exp8_f16(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs),
+                                            vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs));
+                            if (j0 < lo || j0 + 7 > hi) {
+                                const int16x8_t j8 = vaddq_s16(vdupq_n_s16(j0), (int16x8_t) {0,1,2,3,4,5,6,7});
+                                e8 = vbslq_f16(vandq_u16(vcgeq_s16(j8, vdupq_n_s16(lo)), vcleq_s16(j8, vdupq_n_s16(hi))), e8, vdupq_n_f16(0.f));
+                            }
+                            b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(vcvt_f32_f16(vget_low_f16(e8)), vcvt_f32_f16(vget_high_f16(e8))));
+                            vst1q_f16(Pb + (size_t)r * 8, e8);
+                            continue;
+                        }
+                        float32x4_t e0 = v_expf_neg(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_low_f16(s8)), vs));
+                        float32x4_t e1 = v_expf_neg(vfmaq_f32(b.mx4[r], vcvt_f32_f16(vget_high_f16(s8)), vs));
+                        if (j0 < lo || j0 + 7 > hi) {
+                            const int32x4_t j0v = vaddq_s32(lane, vdupq_n_s32(j0)), j1v = vaddq_s32(lane, vdupq_n_s32(j0 + 4));
+                            const int32x4_t lov = vdupq_n_s32(lo), hiv = vdupq_n_s32(hi);
+                            e0 = vbslq_f32(vandq_u32(vcgeq_s32(j0v, lov), vcleq_s32(j0v, hiv)), e0, zero);
+                            e1 = vbslq_f32(vandq_u32(vcgeq_s32(j1v, lov), vcleq_s32(j1v, hiv)), e1, zero);
+                        }
+                        b.sm4[r] = vaddq_f32(b.sm4[r], vaddq_f32(e0, e1));
+                        vst1q_f16(Pb + (size_t)r * 8, vcombine_f16(vcvt_f16_f32(e0), vcvt_f16_f32(e1)));
+                    }
+                }
+                for (int r = 0; r < M; r++) { const float s = vaddvq_f32(b.sm4[r]); b.inv[r] = s > 0.f ? 1.0f / s : 0.f; }
+                t3c = prof ? rknpu_prof::now_ms() : 0;
             }
-            for (int r = 0; r < M; r++) { const float s = vaddvq_f32(b.sm4[r]); b.inv[r] = s > 0.f ? 1.0f / s : 0.f; }
-            double t3c = prof ? rknpu_prof::now_ms() : 0;
             // exact generic path for rows with non-trivial mask values inside their range
             for (int r = 0; r < M; r++) {
                 int t; if (!row_tok(r, t) || row_clean[t]) continue;
